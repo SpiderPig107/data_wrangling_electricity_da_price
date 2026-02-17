@@ -1,0 +1,149 @@
+---
+title: "Ireland_Electricity_Market_v.1.0"
+output: github_document
+date: "2026-01-03"
+---
+
+Import required libraries
+```{r}
+# install.packages("forecast")
+# install.packages("ggfortify")
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(lubridate)
+library(readr)
+library(xts)
+library(zoo)
+library(forecast)
+library(ggplot2)
+library(ggfortify)
+```
+
+Import dataset
+```{r}
+wholesale_data_master <- read.csv("Ireland.csv")
+gen_2018_2019_master <- read_xlsx("2018_2019_System_Data_Ireland.xlsx")
+gen_2020_2021_master <- read_xlsx("2020_2021_System_Data_Ireland.xlsx")
+gen_2022_2023_master <- read_xlsx("2022_2023_System_Data_Ireland.xlsx")
+gen_2024_master <- read_xlsx("2024_System_Data_Ireland.xlsx")
+gen_2025_master <- read_xlsx("2025_System_Data_Ireland_until_Nov.xlsx")
+```
+
+## Data Cleaning
+First filter: Select only IE columns
+```{r}
+colnames(wholesale_data_master) # To keep: 1) Datetime..Local; 2) Price..EUR.MWhe
+
+# First filter: keep the ones that has IE in it.
+gen_list <- list(y2018_2019 = gen_2018_2019_master,
+                 y2020_2021 = gen_2020_2021_master, 
+                 y2022_2023 = gen_2022_2023_master, 
+                 y2024 = gen_2024_master, 
+                 y2025 = gen_2025_master)
+
+gen_ie_only <- list()
+
+for (name in names(gen_list)) {
+  gen_ie_only[[name]] <- gen_list[[name]] %>% 
+    select(DateTime, contains("IE"))
+}
+
+gen_ie_master <- bind_rows(gen_ie_only) # Master file that contains all generation information for Ireland (IE)
+```
+
+Second Filter: Select only the columns necessary for analysis
+```{r}
+gen_ie_relevant <- gen_ie_master %>% 
+  select("DateTime", "IE Generation", "IE Demand", "IE Wind Availability", "IE Wind Generation") %>%
+  rename(timestamp = "DateTime", 
+         generation = "IE Generation", 
+         demand = "IE Demand", 
+         wind_availability = "IE Wind Availability",
+         wind_generation = "IE Wind Generation") %>% 
+  mutate(timestamp = as.POSIXct(timestamp, format = "%Y-%m-%d %H:%M:%S")) 
+```
+
+Third Filter: Remove duplicated timestamps and convert to xts
+```{r}
+sum(duplicated(gen_ie_relevant$timestamp)) 
+gen_ie_relevant[duplicated(gen_ie_relevant$timestamp), ]
+
+# There are duplicated timestamps, which caused the xts index to look weird. We will keep the first ones it sees and delete the rest.
+
+gen_ie_xts <- gen_ie_relevant %>% 
+  distinct(timestamp, .keep_all = TRUE) %>% 
+  { as.xts(.[ , -1], order.by = .$timestamp) }
+```
+
+Fourth Filter: Check if there are any rows with NAs
+```{r}
+colSums(is.na(gen_ie_xts))
+
+# No NAs
+```
+
+Fifth Filter: Keep only rows where the minute is exactly 00 (hourly peridocity)
+```{r}
+periodicity(gen_ie_xts) # 15 min periodicity. We need it to be hourly only
+
+# Filter for exactly the start of the hour
+gen_ie_hourly_xts <- gen_ie_xts[format(index(gen_ie_xts), "%M:%S") == "00:00"]
+
+periodicity(gen_ie_hourly_xts)
+
+# Data is clean
+```
+
+## Clean wholesale_master_data
+Join gen_ie_hourly_xts with wholesale_master_data
+```{r}
+# Change the names of the columns and select relevant ones only
+colnames(wholesale_data_master)
+
+wholesale_trimmed <- wholesale_data_master %>% 
+  rename(timestamp = "Datetime..Local.", 
+         price_EUR_MWhe = "Price..EUR.MWhe.") %>% 
+  mutate(timestamp = as.POSIXct(timestamp, format = "%Y-%m-%d %H:%M:%S", tz = "UTC")) %>% 
+  select("timestamp", "price_EUR_MWhe") 
+
+# Check if there are duplicated rows or NAs
+sum(duplicated(wholesale_trimmed)) # 0. No duplicated rows.
+colSums(is.na(wholesale_trimmed)) # 0. No NAs.
+
+# Check if timestamps have duplicates
+sum(duplicated(wholesale_trimmed$timestamp)) # There are duplicated timestamps
+
+wholesale_trimmed[duplicated(wholesale_trimmed$timestamp), ] # There are the duplicated timestamps. We will keep the first ones it sees and delete the rest.
+
+wholesale_xts <- wholesale_trimmed %>% 
+  distinct(timestamp, .keep_all = TRUE) %>% 
+  {as.xts(.[ ,-1], order.by = .$timestamp)}
+```
+
+Merge gen_ie_hourly_xts with wholesale_master_data and match the dates
+```{r}
+periodicity(gen_ie_hourly_xts)
+periodicity(wholesale_xts)
+
+# start_date: 2018-10-01 23:00:00
+# end_date: 2025-11-30 23:00:00
+
+gen_subset <- gen_ie_hourly_xts["2018-10-01 23:00:00/2025-11-30 23:00:00"]
+price_subset <- wholesale_xts["2018-10-01 23:00:00/2025-11-30 23:00:00"]
+
+ireland_data <- merge(gen_subset, price_subset, join = "inner")
+
+names(ireland_data) <- c("generation_MW", "demand_MW", "wind_availability_MW", 
+                         "wind_generation_MW", "spot_price_EUR_MWh")
+```
+
+Export cleaned dataset as csv file
+```{r}
+export_df <- fortify(ireland_data) %>% # to make index column become a real column
+  as.data.frame() %>% 
+  rename(timestamp = Index)
+
+write.csv(export_df, file = "Ireland_Cleaned_Data.csv", row.names = FALSE)
+```
+
